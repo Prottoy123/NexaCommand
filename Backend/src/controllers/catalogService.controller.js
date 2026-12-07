@@ -3,6 +3,8 @@ import prisma from "../index.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import {getDeadStockCutoffDate,enrichCatalogItem } from "../service/catalog.service.js"
+
 import {
   uploadOnCloudinary,
   deleteFromCloudinary,
@@ -522,6 +524,149 @@ export const getCatalogItems = asyncHandler(async (req, res) => {
       )
     );
 });
+
+export const getCatalogItemById = asyncHandler(async (req, res) => {
+
+  const tenantId = req.tenantId || req.user.tenantId;
+  const { id: userId, role } = req.user;
+  const { itemId } = req.params;
+  const { lowStockThreshold } = req.query;
+
+  // Validate itemId UUID format before querying the database
+  const cleanItemId = typeof itemId === "string" ? itemId.trim() : "";
+  const UUID_REGEX =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  if (!cleanItemId || !UUID_REGEX.test(cleanItemId)) {
+    throw new ApiError(400, "Invalid catalog item ID format.");
+  }
+
+  // Validate optional lowStockThreshold query parameter
+  let parsedLowStockThreshold = DEFAULT_LOW_STOCK_THRESHOLD;
+  if (
+    lowStockThreshold !== undefined &&
+    lowStockThreshold !== null &&
+    String(lowStockThreshold).trim() !== ""
+  ) {
+    const numThreshold = Number(lowStockThreshold);
+    if (!Number.isInteger(numThreshold) || numThreshold < 0) {
+      throw new ApiError(
+        400,
+        "lowStockThreshold must be a valid non-negative integer."
+      );
+    }
+    parsedLowStockThreshold = numThreshold;
+  }
+
+  // Fetch tenant-scoped item with branch details and invoice usage count
+  const item = await prisma.catalogItem.findFirst({
+    where: {
+      id: cleanItemId,
+      tenantId,
+    },
+    include: {
+      branch: {
+        select: {
+          id: true,
+          name: true,
+          location: true,
+          contactNumber: true,
+        },
+      },
+      _count: {
+        select: {
+          invoiceItems: true,
+        },
+      },
+    },
+  });
+
+  if (!item) {
+    throw new ApiError(404, "Catalog item not found.");
+  }
+
+  // Enforce Zero-Trust role and branch isolation
+  if (role === UserRole.ORG_OWNER || role === UserRole.HR) {
+    // Owner and HR have full read visibility within their tenant
+  } else if (role === UserRole.BRANCH_MANAGER) {
+    const managedBranch = await prisma.branch.findFirst({
+      where: {
+        tenantId,
+        managerId: userId,
+      },
+      select: { id: true },
+    });
+
+    if (!managedBranch) {
+      throw new ApiError(
+        403,
+        "You are not assigned as a manager to any active branch."
+      );
+    }
+
+    // Allow own branch items and global services (branchId: null); block other branches
+    if (item.branchId !== null && item.branchId !== managedBranch.id) {
+      throw new ApiError(
+        403,
+        "Branch managers can only view catalog items for their own branch."
+      );
+    }
+  } else if (role === UserRole.STAFF) {
+    const staffUser = await prisma.user.findFirst({
+      where: {
+        id: userId,
+        tenantId,
+      },
+      select: { branchId: true },
+    });
+
+    if (!staffUser) {
+      throw new ApiError(404, "Staff profile not found.");
+    }
+
+    // Allow own branch items and global services (branchId: null); block other branches
+    if (item.branchId !== null && item.branchId !== staffUser.branchId) {
+      throw new ApiError(
+        403,
+        "You can only view catalog items for your assigned branch."
+      );
+    }
+  } else {
+    throw new ApiError(403, "You are not authorized to view this catalog item.");
+  }
+
+  // Inject dynamic dead-stock, active bounty, and low-stock flags
+  const now = new Date();
+  const deadStockCutoffDate = getDeadStockCutoffDate(now);
+
+  const enrichedItem = enrichCatalogItem(item, {
+    referenceDate: now,
+    cutoffDate: deadStockCutoffDate,
+    lowStockThreshold: parsedLowStockThreshold,
+  });
+
+  // Replace raw Prisma _count with clean frontend-friendly fields
+  const { _count, ...cleanItem } = enrichedItem;
+  const salesUsageCount = _count?.invoiceItems ?? 0;
+
+  const finalPayload = {
+    ...cleanItem,
+    salesUsageCount,
+    isDeletable: salesUsageCount === 0,
+  };
+
+  return res
+    .status(200)
+    .json(
+      new ApiResponse(
+        200,
+        finalPayload,
+        "Catalog item fetched successfully."
+      )
+    );
+}); 
+
+
 
 
 
