@@ -666,6 +666,217 @@ export const getCatalogItemById = asyncHandler(async (req, res) => {
     );
 }); 
 
+const updateCatalogItem = asyncHandler(async (req, res) => {
+  const tenantId = req.tenantId || req.user.tenantId;
+  const { id: userId, role } = req.user;
+  const itemId = req.params.itemId?.trim();
+  const localFilePath = req.file?.path || null;
+
+  if (!itemId) {
+    throw new ApiError(400, "Catalog item ID is required.");
+  }
+
+  if (role !== UserRole.ORG_OWNER && role !== UserRole.BRANCH_MANAGER) {
+    throw new ApiError(403, "You are not authorized to update catalog items.");
+  }
+
+  // Block fields that have dedicated workflows or cannot change after creation
+  const blockedFields = ["itemType", "stock", "lastRestockedAt", "branchId"];
+  const sentBlockedField = blockedFields.find(
+    (field) => req.body[field] !== undefined
+  );
+  if (sentBlockedField) {
+    throw new ApiError(
+      400,
+      `'${sentBlockedField}' cannot be updated from this endpoint.`
+    );
+  }
+
+  //Fetch tenant-scoped item and verify branch manager ownership
+  const existingItem = await prisma.catalogItem.findFirst({
+    where: {
+      id: itemId,
+      tenantId,
+    },
+  });
+
+  if (!existingItem) {
+    throw new ApiError(404, "Catalog item not found.");
+  }
+
+  if (role === UserRole.BRANCH_MANAGER) {
+    const managedBranch = await prisma.branch.findFirst({
+      where: {
+        tenantId,
+        managerId: userId,
+      },
+      select: { id: true },
+    });
+
+    // Block if unassigned, wrong branch, or global service (branchId: null)
+    if (!managedBranch || existingItem.branchId !== managedBranch.id) {
+      throw new ApiError(
+        403,
+        "Branch managers can only update items belonging to their own branch."
+      );
+    }
+  }
+
+  // Build dynamic update payload only for fields sent in the request
+  const { name, sku, price, bountyAmount } = req.body;
+  const updateData = {};
+
+  if (name !== undefined) {
+    const trimmedName = String(name).trim();
+    if (!trimmedName) {
+      throw new ApiError(400, "Item name cannot be empty.");
+    }
+    updateData.name = trimmedName;
+  }
+
+  if (sku !== undefined) {
+    const normalizedSku = String(sku).trim().toUpperCase();
+    if (!normalizedSku) {
+      throw new ApiError(400, "SKU cannot be empty.");
+    }
+    updateData.sku = normalizedSku;
+  }
+
+  if (price !== undefined) {
+    const parsedPrice = Number(price);
+    if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+      throw new ApiError(400, "Price must be a valid number greater than 0.");
+    }
+    updateData.price = parsedPrice;
+  }
+
+  if (bountyAmount !== undefined) {
+    const parsedBounty = Number(bountyAmount);
+    if (!Number.isFinite(parsedBounty) || parsedBounty < 0) {
+      throw new ApiError(
+        400,
+        "Bounty amount must be a valid non-negative number."
+      );
+    }
+
+    if (
+      existingItem.itemType === ItemType.DIGITAL_SERVICE &&
+      parsedBounty > 0
+    ) {
+      throw new ApiError(
+        400,
+        "Digital services cannot have a dead-stock bounty amount."
+      );
+    }
+
+    updateData.bountyAmount = parsedBounty;
+  }
+
+  // Reject empty update requests before hitting DB or Cloudinary
+  if (Object.keys(updateData).length === 0 && !localFilePath) {
+    throw new ApiError(400, "Provide at least one field or image to update.");
+  }
+
+  // Cross-field check: effective bounty must never exceed effective price
+  const effectivePrice = updateData.price ?? Number(existingItem.price);
+  const effectiveBounty =
+    updateData.bountyAmount ?? Number(existingItem.bountyAmount);
+
+  if (effectiveBounty > effectivePrice) {
+    throw new ApiError(400, "Bounty amount cannot exceed the item price.");
+  }
+
+  // Check duplicate SKU only if SKU actually changed
+  if (updateData.sku && updateData.sku !== existingItem.sku.toUpperCase()) {
+    const duplicateSkuItem = await prisma.catalogItem.findFirst({
+      where: {
+        tenantId,
+        branchId: existingItem.branchId,
+        id: { not: existingItem.id },
+        sku: {
+          equals: updateData.sku,
+          mode: "insensitive",
+        },
+      },
+      select: { id: true },
+    });
+
+    if (duplicateSkuItem) {
+      throw new ApiError(
+        409,
+        `An item with SKU '${updateData.sku}' already exists in this scope.`
+      );
+    }
+  }
+
+  //Safe-Swap Cloudinary upload (only after all checks pass)
+  let uploadedImage = null;
+
+  if (localFilePath) {
+    uploadedImage = await uploadOnCloudinary(localFilePath, "catalog");
+
+    if (!uploadedImage?.secure_url) {
+      throw new ApiError(500, "Failed to upload new item image.");
+    }
+
+    updateData.imageUrl = uploadedImage.secure_url;
+  }
+
+  // Save update and AuditLog atomically; rollback new image on DB failure
+  let updatedItem;
+  try {
+    updatedItem = await prisma.$transaction(async (tx) => {
+      const savedItem = await tx.catalogItem.update({
+        where: { id: existingItem.id },
+        data: updateData,
+        include: {
+          branch: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          tenantId,
+          userId,
+          action: "CATALOG_ITEM_UPDATED",
+          targetResource: `CatalogItem:${savedItem.id} (Fields: ${Object.keys(updateData).join(", ")})`,
+        },
+      });
+
+      return savedItem;
+    });
+  } catch (dbError) {
+    // Delete newly uploaded image so old image remains intact
+    if (uploadedImage?.public_id) {
+      await deleteFromCloudinary(
+        uploadedImage.public_id,
+        uploadedImage.resource_type
+      );
+    }
+    throw dbError;
+  }
+
+  // Delete old image asynchronously (non-blocking) after DB commit succeeds
+  if (uploadedImage && existingItem.imageUrl) {
+    deleteFromCloudinary(existingItem.imageUrl);
+  }
+
+  return res
+    .status(200)
+    .json(
+      new ApiResponse(
+        200,
+        enrichCatalogItem(updatedItem),
+        "Catalog item updated successfully."
+      )
+    );
+});
+
 
 
 
