@@ -666,7 +666,7 @@ export const getCatalogItemById = asyncHandler(async (req, res) => {
     );
 }); 
 
-const updateCatalogItem = asyncHandler(async (req, res) => {
+export const updateCatalogItem = asyncHandler(async (req, res) => {
   const tenantId = req.tenantId || req.user.tenantId;
   const { id: userId, role } = req.user;
   const itemId = req.params.itemId?.trim();
@@ -876,6 +876,314 @@ const updateCatalogItem = asyncHandler(async (req, res) => {
       )
     );
 });
+
+export const updateCatalogStock = asyncHandler(async (req, res) => {
+  const tenantId = req.tenantId || req.user.tenantId;
+  const { id: userId, role } = req.user;
+  const itemId = req.params.itemId?.trim();
+  const { action, quantity, reason } = req.body || {};
+
+  // Validate ID, role, action mode, and integer quantity
+  if (!itemId) {
+    throw new ApiError(400, "Catalog item ID is required.");
+  }
+
+  if (role !== UserRole.ORG_OWNER && role !== UserRole.BRANCH_MANAGER) {
+    throw new ApiError(403, "You are not authorized to update stock.");
+  }
+
+  const normalizedAction = String(action || "").trim().toUpperCase();
+  const allowedActions = ["RESTOCK", "DEDUCT", "SET"];
+
+  if (!allowedActions.includes(normalizedAction)) {
+    throw new ApiError(
+      400,
+      `Invalid action. Allowed values are: ${allowedActions.join(", ")}.`
+    );
+  }
+
+  const rawQuantity = typeof quantity === "string" ? quantity.trim() : quantity;
+  const parsedQuantity =
+    rawQuantity === "" || rawQuantity === null || typeof rawQuantity === "boolean"
+      ? NaN
+      : Number(rawQuantity);
+
+  if (!Number.isInteger(parsedQuantity)) {
+    throw new ApiError(400, "Quantity must be a valid integer.");
+  }
+
+  if (normalizedAction === "SET" && parsedQuantity < 0) {
+    throw new ApiError(400, "Stock quantity cannot be negative for SET mode.");
+  }
+
+  if (normalizedAction !== "SET" && parsedQuantity <= 0) {
+    throw new ApiError(
+      400,
+      `Quantity must be greater than 0 for ${normalizedAction} mode.`
+    );
+  }
+
+  const cleanReason = typeof reason === "string" ? reason.trim() : "";
+
+  // Fetch tenant-scoped item, verify physical type, and enforce branch ownership
+  const existingItem = await prisma.catalogItem.findFirst({
+    where: {
+      id: itemId,
+      tenantId,
+    },
+  });
+
+  if (!existingItem) {
+    throw new ApiError(404, "Catalog item not found.");
+  }
+
+  if (existingItem.itemType !== ItemType.PHYSICAL_GOOD) {
+    throw new ApiError(
+      400,
+      "Stock updates are only allowed for physical goods."
+    );
+  }
+
+  if (role === UserRole.BRANCH_MANAGER) {
+    const managedBranch = await prisma.branch.findFirst({
+      where: {
+        tenantId,
+        managerId: userId,
+      },
+      select: { id: true },
+    });
+
+    if (!managedBranch || existingItem.branchId !== managedBranch.id) {
+      throw new ApiError(
+        403,
+        "Branch managers can only update stock for items in their own branch."
+      );
+    }
+  }
+
+  // Execute concurrency-safe stock update and AuditLog atomically
+  const now = new Date();
+  const branchSelect = {
+    branch: {
+      select: {
+        id: true,
+        name: true,
+      },
+    },
+  };
+
+  const updatedItem = await prisma.$transaction(async (tx) => {
+    let savedItem;
+    let previousStock;
+
+    if (normalizedAction === "RESTOCK") {
+      // Handle legacy null stock safely; otherwise increment atomically and reset dead-stock clock
+      savedItem = await tx.catalogItem.update({
+        where: { id: existingItem.id },
+        data: {
+          stock:
+            existingItem.stock === null
+              ? parsedQuantity
+              : { increment: parsedQuantity },
+          lastRestockedAt: now,
+        },
+        include: branchSelect,
+      });
+
+      previousStock = savedItem.stock - parsedQuantity;
+    } else if (normalizedAction === "DEDUCT") {
+      // Atomic conditional decrement prevents negative stock under concurrent sales
+      const deductResult = await tx.catalogItem.updateMany({
+        where: {
+          id: existingItem.id,
+          tenantId,
+          stock: { gte: parsedQuantity },
+        },
+        data: {
+          stock: { decrement: parsedQuantity },
+        },
+      });
+
+      if (deductResult.count === 0) {
+        throw new ApiError(
+          400,
+          `Insufficient stock. Available stock is less than ${parsedQuantity}.`
+        );
+      }
+
+      savedItem = await tx.catalogItem.findUnique({
+        where: { id: existingItem.id },
+        include: branchSelect,
+      });
+
+      previousStock = savedItem.stock + parsedQuantity;
+    } else {
+      // SET mode: reset lastRestockedAt only if audited stock increased
+      previousStock = existingItem.stock ?? 0;
+      const setData = { stock: parsedQuantity };
+
+      if (parsedQuantity > previousStock) {
+        setData.lastRestockedAt = now;
+      }
+
+      savedItem = await tx.catalogItem.update({
+        where: { id: existingItem.id },
+        data: setData,
+        include: branchSelect,
+      });
+    }
+
+    const reasonText = cleanReason ? ` | Reason: ${cleanReason}` : "";
+    await tx.auditLog.create({
+      data: {
+        tenantId,
+        userId,
+        action: "CATALOG_STOCK_UPDATED",
+        targetResource: `CatalogItem:${savedItem.id} | Mode:${normalizedAction} | Qty:${parsedQuantity} | Stock:${previousStock} to ${savedItem.stock}${reasonText}`,
+      },
+    });
+
+    return savedItem;
+  });
+
+  // Return dynamically enriched item so dead-stock and low-stock flags update immediately
+  return res
+    .status(200)
+    .json(
+      new ApiResponse(
+        200,
+        enrichCatalogItem(updatedItem),
+        "Catalog item stock updated successfully."
+      )
+    );
+});
+
+export const deleteCatalogItem = asyncHandler(async (req, res) => {
+  const tenantId = req.tenantId || req.user.tenantId;
+  const { id: userId, role } = req.user;
+  const itemId = req.params.itemId?.trim();
+
+  // Validate item ID and role
+  if (!itemId) {
+    throw new ApiError(400, "Catalog item ID is required.");
+  }
+
+  if (role !== UserRole.ORG_OWNER && role !== UserRole.BRANCH_MANAGER) {
+    throw new ApiError(403, "You are not authorized to delete catalog items.");
+  }
+
+  //  Fetch tenant-scoped item with invoice usage count and verify branch ownership
+  const existingItem = await prisma.catalogItem.findFirst({
+    where: {
+      id: itemId,
+      tenantId,
+    },
+    include: {
+      _count: {
+        select: {
+          invoiceItems: true,
+        },
+      },
+    },
+  });
+
+  if (!existingItem) {
+    throw new ApiError(404, "Catalog item not found.");
+  }
+
+  if (role === UserRole.BRANCH_MANAGER) {
+    const managedBranch = await prisma.branch.findFirst({
+      where: {
+        tenantId,
+        managerId: userId,
+      },
+      select: { id: true },
+    });
+
+    // Block if unassigned, wrong branch, or global service (branchId: null)
+    if (!managedBranch || existingItem.branchId !== managedBranch.id) {
+      throw new ApiError(
+        403,
+        "Branch managers can only delete items belonging to their own branch."
+      );
+    }
+  }
+
+  // Block deletion if item has invoice history or remaining physical stock
+  if (existingItem._count.invoiceItems > 0) {
+    throw new ApiError(
+      409,
+      "Cannot delete this item because it is already linked to existing invoices."
+    );
+  }
+
+  if (
+    existingItem.itemType === ItemType.PHYSICAL_GOOD &&
+    (existingItem.stock ?? 0) > 0
+  ) {
+    throw new ApiError(
+      400,
+      "Cannot delete an item with active stock. Please deduct or set stock to 0 first."
+    );
+  }
+
+  // Delete item and save AuditLog snapshot atomically
+  const deletedSnapshot = `CatalogItem:${existingItem.id} | Name:${existingItem.name} | SKU:${existingItem.sku} | Type:${existingItem.itemType} | Price:${Number(existingItem.price)} | Branch:${existingItem.branchId || "GLOBAL"}`;
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.catalogItem.delete({
+        where: { id: existingItem.id },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          tenantId,
+          userId,
+          action: "CATALOG_ITEM_DELETED",
+          targetResource: deletedSnapshot,
+        },
+      });
+    });
+  } catch (dbError) {
+    // Handle race condition if an invoice linked this item right before delete
+    if (dbError?.code === "P2003") {
+      throw new ApiError(
+        409,
+        "Cannot delete this item because it was just linked to an invoice."
+      );
+    }
+
+    // Handle race condition if a concurrent request already deleted this item
+    if (dbError?.code === "P2025") {
+      throw new ApiError(404, "Catalog item was already deleted.");
+    }
+
+    throw dbError;
+  }
+
+  // Delete Cloudinary image asynchronously (non-blocking) after DB commit
+  if (existingItem.imageUrl) {
+    deleteFromCloudinary(existingItem.imageUrl);
+  }
+
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      {
+        id: existingItem.id,
+        name: existingItem.name,
+        sku: existingItem.sku,
+      },
+      "Catalog item deleted successfully."
+    )
+  );
+});
+
+
+
+
+
 
 
 
